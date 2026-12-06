@@ -1,97 +1,163 @@
+import threading
+import multiprocessing
 import time
 
-from sensors import dht22_sensor
-from sensors import bh1750_sensor
+from core.system_state import SystemState
 
-from actuators import led
-from actuators import fan
-from actuators import grow_light
+from tasks.temperature_task import temperature_task
+from tasks.light_task import light_task
+from tasks.door_task import door_task
+from tasks.status_task import status_task
+from tasks.vision_task import vision_task
 
-from controllers.temperature_control import hysteresis_control
-from controllers.light_control import proportional_light_control
+
+# Vision can be enabled after hardware setup
+ENABLE_VISION = False
+
 
 def main():
-    dht = None
-    bus = None
-    red_led = None
-    green_led = None
-    cooling_fan = None
-    fan_state = False
-    plant_light = None
+
+    # Initialize shared system state
+    system_state = SystemState()
+
+    # Thread stop event
+    stop_event = threading.Event()
+
+    # Multiprocessing context
+    ctx = multiprocessing.get_context("spawn")
+
+    # Process stop event
+    vision_stop_event = ctx.Event()
+
+    # Inter-process communication queue
+    door_queue = ctx.Queue(maxsize=1)
+
+    # Create temperature thread
+    temperature_thread = threading.Thread(
+        name="TemperatureThread",
+        target=temperature_task,
+        args=(stop_event, system_state)
+    )
+
+    # Create light thread
+    light_thread = threading.Thread(
+        name="LightThread",
+        target=light_task,
+        args=(stop_event, system_state)
+    )
+
+    # Create door thread
+    door_thread = threading.Thread(
+        name="DoorThread",
+        target=door_task,
+        args=(stop_event, system_state, door_queue)
+    )
+
+    # Create status thread
+    status_thread = threading.Thread(
+        name="StatusThread",
+        target=status_task,
+        args=(stop_event, system_state)
+    )
+
+    threads = [
+        temperature_thread,
+        light_thread,
+        door_thread,
+        status_thread
+    ]
+
+    # Create vision process
+    vision_process = None
+
+    if ENABLE_VISION:
+        vision_process = ctx.Process(
+            name="VisionProcess",
+            target=vision_task,
+            args=(vision_stop_event, door_queue)
+        )
+
+    started_threads = []
+    vision_started = False
 
     try:
-        # Initialize sensors
-        dht = dht22_sensor.init_dht22()
-        bus = bh1750_sensor.init_bh1750()
-        # Initialize led
-        red_led = led.init_led(17)
-        green_led = led.init_led(27)
-        cooling_fan = fan.init_fan(18)
-        plant_light = grow_light.init_grow_light(19)
 
-        print("Starting sensor readings...")
+        print("Smart Greenhouse System v0.2.0")
+        print("Starting system...")
 
-        while True:
+        # Start vision process
+        if vision_process is not None:
+            vision_process.start()
+            vision_started = True
+            print("Vision process started")
 
-            # Read DHT22
-            try:
-                temperature, humidity = dht22_sensor.read_dht22(dht)
+        # Start control threads
+        for thread in threads:
+            thread.start()
+            started_threads.append(thread)
+            print(f"{thread.name} started")
 
-                print(f"Temperature: {temperature:.2f} °C")
-                print(f"Humidity: {humidity:.2f} %")
-                
-                fan_state = hysteresis_control(temperature, fan_state)
+        # Main supervision loop
+        while not stop_event.is_set():
 
-                if fan_state:
-                    fan.turn_on(cooling_fan)
-                else:
-                    fan.turn_off(cooling_fan)
+            # Monitor thread health
+            for thread in started_threads:
 
-                print(f"Fan: {'ON' if fan_state else 'OFF'}")
+                if not thread.is_alive():
+                    raise RuntimeError(
+                        f"{thread.name} stopped unexpectedly"
+                    )
 
-            except RuntimeError as e:
-                print(f"Error reading DHT22: {e}")
+            # Monitor vision process health
+            if vision_started:
 
-            
-            # Read BH1750
-            try:
-                lux = bh1750_sensor.read_bh1750(bus)
+                if not vision_process.is_alive():
+                    raise RuntimeError(
+                        "Vision process stopped unexpectedly"
+                    )
 
-                print(f"Light Level: {lux:.2f} lux")
-
-                # Proportional light control
-                brightness = proportional_light_control(lux)
-
-                grow_light.set_brightness(plant_light, brightness)
-
-                print(f"Grow Light: {brightness * 100:.1f}%")
-
-            except OSError as e:
-                print(f"Error reading BH1750: {e}")
-
-            time.sleep(2.5)
+            stop_event.wait(1.0)
 
     except KeyboardInterrupt:
-        print("System stopped.")
+
+        print("\nShutdown requested")
+
+    except Exception as e:
+
+        system_state.update_fault(True)
+        print(f"System error: {e}")
+        raise
 
     finally:
-        if dht is not None:
-            dht22_sensor.close_dht22(dht)
 
-        if bus is not None:
-            bh1750_sensor.close_bh1750(bus)
+        print("Stopping system...")
 
-        if red_led is not None:
-            led.close_led(red_led)
+        # Send stop signals
+        stop_event.set()
+        vision_stop_event.set()
 
-        if green_led is not None:
-            led.close_led(green_led)
-            
-        if cooling_fan is not None:
-            fan.close_fan(cooling_fan)
-            
-        if plant_light is not None:
-            grow_light.close_grow_light(plant_light)
+        # Wait for vision process
+        if vision_started:
+
+            vision_process.join(timeout=5)
+
+            if vision_process.is_alive():
+                vision_process.terminate()
+                vision_process.join()
+
+            print("Vision process stopped")
+
+        # Wait for control threads
+        for thread in started_threads:
+            thread.join()
+            print(f"{thread.name} stopped")
+
+        # Release queue resources
+        door_queue.close()
+        door_queue.join_thread()
+
+        print("System shutdown completed")
+
 
 if __name__ == "__main__":
     main()
